@@ -546,5 +546,66 @@ int main() {
         })) << "the soft decoder takes the mode too";
     };
 
+    // IEEE 802.15.4g's K = 4 recursive systematic code, parity before systematic, padded to 16 steps.
+    const auto rsc = [] { return gr::property_map{{"constraint_length", gr::Size_t{4U}}, {"polynomials", std::vector<gr::Size_t>{015U, 017U}}, {"feedback", gr::Size_t{017U}}}; };
+
+    "a recursive code is systematic and round-trips through the block pair"_test = [&rsc] {
+        const std::vector<std::uint8_t> info  = randomBits(64UZ);
+        const Record                    coded = encoded(rsc(), info);
+        expect(fatal(eq(coded.signal_values.size(), (64UZ + 3UZ) * 2UZ)));
+        for (std::size_t k = 0UZ; k < info.size(); ++k) {
+            expect(eq(coded.signal_values[2UZ * k + 1UZ], info[k])) << "the second output is the information bit, step" << k;
+        }
+        const auto out = runBlock<ViterbiDecodeSoft, float>(rsc(), {record<float>(asSoft(coded.signal_values))});
+        expect(fatal(eq(out.size(), 1UZ)));
+        expect(std::ranges::equal(out[0UZ].signal_values, info));
+    };
+
+    "a padded frame decodes open from the zero state, its pad and all"_test = [&rsc] {
+        gr::property_map encode = rsc();
+        encode["pad_multiple"]  = gr::Size_t{16U};
+        encode["pad_bit"]       = gr::Size_t{1U};
+        gr::property_map decode = rsc();
+        decode["termination"]   = std::string("open");
+        decode["initial_state"] = std::int32_t{0};
+
+        const std::vector<std::uint8_t> info  = randomBits(37UZ);
+        const Record                    coded = encoded(encode, info);
+        expect(fatal(eq(coded.signal_values.size(), 96UZ))) << "37 + 3 steps padded to 48";
+
+        std::vector<float> window = asSoft(coded.signal_values);
+        window.insert(window.end(), {0.5F, -0.25F, 1.0F, -1.0F}); // a receiver's window runs past the frame
+        const auto out = runBlock<ViterbiDecodeSoft, float>(decode, {record<float>(window)});
+        expect(fatal(eq(out.size(), 1UZ)));
+        expect(eq(out[0UZ].signal_values.size(), 50UZ)) << "every step of an open record";
+        expect(std::ranges::equal(std::span(out[0UZ].signal_values).first(37UZ), info));
+        expect(std::ranges::all_of(std::span(out[0UZ].signal_values).subspan(40UZ, 8UZ), [](std::uint8_t b) { return b == 1U; })) << "the pad decodes as the pad bit";
+    };
+
+    "the recursive and padding settings refuse what they cannot mean"_test = [&rsc] {
+        expect(throws([&rsc] {
+            auto s        = rsc();
+            s["feedback"] = gr::Size_t{016U};
+            std::ignore   = make<ConvEncode>(s);
+        })) << "a feedback that does not tap the register's input";
+        expect(throws([] { std::ignore = make<ConvEncode>({{"code", std::string("ccsds")}, {"feedback", gr::Size_t{0117U}}}); })) << "a named feedforward convention made recursive";
+        expect(throws([&rsc] {
+            auto s       = rsc();
+            s["pad_bit"] = gr::Size_t{2U};
+            std::ignore  = make<ConvEncode>(s);
+        })) << "a pad bit is a bit";
+        expect(throws([&rsc] {
+            auto s             = rsc();
+            s["initial_state"] = std::int32_t{0};
+            std::ignore        = make<ViterbiDecode>(s);
+        })) << "a terminated frame's start state is not a setting";
+        expect(throws([&rsc] {
+            auto s             = rsc();
+            s["termination"]   = std::string("open");
+            s["initial_state"] = std::int32_t{8};
+            std::ignore        = make<ViterbiDecodeSoft>(s);
+        })) << "K = 4 has states 0 to 7";
+    };
+
     return 0;
 }

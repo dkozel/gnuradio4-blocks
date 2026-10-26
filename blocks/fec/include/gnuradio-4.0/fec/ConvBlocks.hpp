@@ -4,6 +4,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <optional>
 #include <format>
 #include <span>
 #include <string>
@@ -54,8 +55,11 @@ namespace detail {
 //! `polynomials` pair — reporting the kernel's own refusals through the graph's exception type.
 //! An explicit setting staged beside a named convention must agree with it: two answers to one
 //! question is a refusal naming both, never a silent preference.
-[[nodiscard]] inline gr::fec::ConvolutionalCode convolutionalCode(gr::Size_t constraintLength, const std::vector<gr::Size_t>& polynomials, const std::string& codeName, gr::Size_t invertOutputs) {
+[[nodiscard]] inline gr::fec::ConvolutionalCode convolutionalCode(gr::Size_t constraintLength, const std::vector<gr::Size_t>& polynomials, const std::string& codeName, gr::Size_t invertOutputs, gr::Size_t feedback = 0U) {
     if (!codeName.empty()) {
+        if (feedback != 0U) {
+            throw gr::exception(std::format("code '{}' is a feedforward convention and feedback {:#o} would make it recursive: one question, two answers", codeName, feedback));
+        }
         const gr::fec::ConvolutionalConvention* convention = gr::fec::conventionByName(codeName);
         if (convention == nullptr) {
             std::string names;
@@ -97,11 +101,26 @@ namespace detail {
     }
 
     gr::fec::ConvolutionalCode code;
-    if (!code.configure(static_cast<std::size_t>(constraintLength), std::span<const std::uint32_t>(generators).first(polynomials.size()), invertOutputs)) {
-        throw gr::exception(std::format("constraint_length must be {} to {}, every polynomial must be nonzero, no wider than constraint_length bits and named once, and invert_outputs may set only bits below the polynomial count; got constraint_length {}, invert_outputs {:#b}", //
-            gr::fec::kConvMinConstraintLength, gr::fec::kConvMaxConstraintLength, constraintLength, invertOutputs));
+    if (!code.configure(static_cast<std::size_t>(constraintLength), std::span<const std::uint32_t>(generators).first(polynomials.size()), invertOutputs, feedback)) {
+        throw gr::exception(std::format("constraint_length must be {} to {}, every polynomial must be nonzero, no wider than constraint_length bits and named once, invert_outputs may set only bits below the polynomial count, and a feedback polynomial must tap bit 0 and fit constraint_length bits; got constraint_length {}, invert_outputs {:#b}, feedback {:#o}", //
+            gr::fec::kConvMinConstraintLength, gr::fec::kConvMaxConstraintLength, constraintLength, invertOutputs, feedback));
     }
     return code;
+}
+
+//! The decoder for @p code under @p termination, starting from @p initialState where the setting names one (-1: none).
+//! A start state is a fact about an open record only; a terminated frame starts in the zero state by construction.
+inline void configureDecoder(gr::fec::ViterbiDecoder& decoder, const gr::fec::ConvolutionalCode& code, gr::fec::ConvTermination termination, std::int32_t initialState) {
+    if (initialState < -1) {
+        throw gr::exception(std::format("initial_state is a state of the code, or -1 for none, got {}", initialState));
+    }
+    if (initialState >= 0 && termination != gr::fec::ConvTermination::Open) {
+        throw gr::exception(std::format("initial_state {} applies to an open record; a terminated frame starts in the zero state by construction", initialState));
+    }
+    const std::optional<std::uint32_t> start = initialState < 0 ? std::nullopt : std::optional<std::uint32_t>(static_cast<std::uint32_t>(initialState));
+    if (!decoder.configure(code, termination, start)) {
+        throw gr::exception(std::format("initial_state {} is not one of the code's {} states", initialState, code.states()));
+    }
 }
 
 //! The termination mode the `termination` setting names, or the refusal naming its two values.
@@ -124,10 +143,17 @@ struct ConvEncode : Block<ConvEncode> {
 @brief Convolutional encode: one information-bit record in, one terminated coded frame out, under the code
 `constraint_length` and `polynomials` name.
 
-A record is a frame. Its `k` information bits become `(k + K - 1) * n` coded bits, the tail being the K-1 zero bits
-that leave the register in the zero state, so the decoder's traceback is exact. Any nonzero length encodes; an empty
-record is refused, counted in `nRecordsRefused` and stated at `stop()`, and the record after it is encoded normally.
-Every frame is terminated, so this block has no `termination` setting.
+A record is a frame. Its `k` information bits become `(k + K - 1) * n` coded bits, the tail being the K-1 steps that
+leave the register in the zero state, so the decoder's traceback is exact. Any nonzero length encodes; an empty record
+is refused, counted in `nRecordsRefused` and stated at `stop()`, and the record after it is encoded normally. Every
+frame is terminated, so this block has no `termination` setting.
+
+`feedback` makes the code recursive: the register's input is the information bit XORed with the parity of `feedback`
+over the bits the register holds, and listing `feedback` among `polynomials` emits the information bit itself, which is
+a recursive systematic code; the tail is then the inputs that drive the register to zero rather than zeros.
+`pad_multiple` pads a frame after its tail with `pad_bit` until its steps are a whole multiple, the pad encoded like
+information, as IEEE 802.15.4g does to 16; a padded frame ends where the pad leaves it, so its decoder runs it `open`
+from `initial_state` 0.
 
 An encoder has no status to report, so the record's metadata crosses unchanged; its signal name and its single-map
 shape follow it, and the output record's extent names its own length. ViterbiDecode and ViterbiDecodeSoft are the
@@ -141,8 +167,11 @@ decoding counterparts.
     Annotated<std::vector<gr::Size_t>, "polynomials", Doc<"one generator per coded bit, 2 to 4 of them, each the octal spelling's value, 0171 and 0133 for the classic K = 7 pair; bit 0 taps the current input bit">, Visible>                           polynomials{};
     Annotated<std::string, "code", Doc<"a published convention supplying constraint_length, polynomials and invert_outputs: 'ccsds', 'ccsds_uninverted', 'nasa_dsn' or 'nasa_dsn_uninverted'; an explicit setting staged beside it must agree">, Visible> code{};
     Annotated<gr::Size_t, "invert_outputs", Doc<"bit j set: coded output j is emitted complemented; bits at or past the polynomial count are refused">>                                                                                                   invert_outputs = 0U;
+    Annotated<gr::Size_t, "feedback", Doc<"recursive codes: the feedback polynomial in the generators' spelling, bit 0 set; 0 for a feedforward code">>                                                                                                    feedback       = 0U;
+    Annotated<gr::Size_t, "pad_multiple", Unit<"steps">, Doc<"pad each frame after its tail to a whole multiple of this many steps; 0 pads nothing">>                                                                                                   pad_multiple   = 0U;
+    Annotated<gr::Size_t, "pad_bit", Doc<"the information bit of every pad step, 0 or 1">>                                                                                                                                                              pad_bit        = 0U;
 
-    GR_MAKE_REFLECTABLE(ConvEncode, in, out, constraint_length, polynomials, code, invert_outputs);
+    GR_MAKE_REFLECTABLE(ConvEncode, in, out, constraint_length, polynomials, code, invert_outputs, feedback, pad_multiple, pad_bit);
 
     gr::fec::ConvolutionalCode _code{};
     bool                       _configured = false;
@@ -157,7 +186,10 @@ decoding counterparts.
     void start() { rebuild(); }
 
     void rebuild() {
-        _code       = detail::convolutionalCode(constraint_length.value, polynomials.value, code.value, invert_outputs.value);
+        if (pad_bit.value > 1U) {
+            throw gr::exception(std::format("pad_bit is an information bit, 0 or 1, got {}", pad_bit.value));
+        }
+        _code       = detail::convolutionalCode(constraint_length.value, polynomials.value, code.value, invert_outputs.value, feedback.value);
         _configured = true;
     }
 
@@ -184,8 +216,8 @@ decoding counterparts.
             }
 
             DataSet<std::uint8_t> coded;
-            coded.signal_values.resize(gr::fec::convolutionalEncodedBits(_code, bits));
-            std::ignore = gr::fec::convolutionalEncode(_code, record.signal_values, coded.signal_values);
+            coded.signal_values.resize(gr::fec::convolutionalEncodedBits(_code, bits, pad_multiple.value));
+            std::ignore = gr::fec::convolutionalEncode(_code, record.signal_values, coded.signal_values, pad_multiple.value, static_cast<std::uint8_t>(pad_bit.value));
             detail::carry(coded, record);
 
             ++nRecords;
@@ -221,6 +253,10 @@ map gains one to carry the key.
 
 There is no `uncorrectable_errors`: the trellis has a best path through any received word, so the key would always be
 zero. The distance in `corrected_errors` is how far the received frame stood from the path chosen.
+
+`feedback` names a recursive code as at ConvEncode. Under `open`, `initial_state` states where the record's path starts
+when that is known: 0 for a frame cut from its first coded bit whose end is not known, such as a padded frame or a
+receiver's window that runs past the frame; the traceback then starts from the best final state.
 )"">;
 
     PortIn<DataSet<std::uint8_t>, Async>  in;
@@ -231,8 +267,10 @@ zero. The distance in `corrected_errors` is how far the received frame stood fro
     Annotated<std::string, "code", Doc<"a published convention supplying constraint_length, polynomials and invert_outputs: 'ccsds', 'ccsds_uninverted', 'nasa_dsn' or 'nasa_dsn_uninverted'; an explicit setting staged beside it must agree">, Visible> code{};
     Annotated<gr::Size_t, "invert_outputs", Doc<"bit j set: coded output j arrived complemented and is compared against the complement; bits at or past the polynomial count are refused">>                                                               invert_outputs = 0U;
     Annotated<std::string, "termination", Doc<"'terminated': the frame ends in the zero state and carries K-1 tail bits. 'open': a record cut out of a continuous stream, every step an information bit and both end states free">>                       termination    = std::string("terminated");
+    Annotated<gr::Size_t, "feedback", Doc<"recursive codes: the feedback polynomial in the generators' spelling, bit 0 set; 0 for a feedforward code">>                                                                                                    feedback       = 0U;
+    Annotated<std::int32_t, "initial_state", Doc<"'open' only: the state the record's path starts in, e.g. 0 for a frame cut from its first bit; -1 when unknown">>                                                                                       initial_state  = -1;
 
-    GR_MAKE_REFLECTABLE(ViterbiDecode, in, out, constraint_length, polynomials, code, invert_outputs, termination);
+    GR_MAKE_REFLECTABLE(ViterbiDecode, in, out, constraint_length, polynomials, code, invert_outputs, termination, feedback, initial_state);
 
     gr::fec::ConvolutionalCode _code{};
     gr::fec::ViterbiDecoder    _decoder{};
@@ -250,9 +288,9 @@ zero. The distance in `corrected_errors` is how far the received frame stood fro
     void start() { rebuild(); }
 
     void rebuild() {
-        _code        = detail::convolutionalCode(constraint_length.value, polynomials.value, code.value, invert_outputs.value);
+        _code        = detail::convolutionalCode(constraint_length.value, polynomials.value, code.value, invert_outputs.value, feedback.value);
         _termination = detail::terminationByName(termination.value);
-        std::ignore  = _decoder.configure(_code, _termination);
+        detail::configureDecoder(_decoder, _code, _termination, initial_state.value);
         _configured  = true;
     }
 
@@ -328,8 +366,10 @@ drops and the metadata carry are ViterbiDecode's.
     Annotated<std::string, "code", Doc<"a published convention supplying constraint_length, polynomials and invert_outputs: 'ccsds', 'ccsds_uninverted', 'nasa_dsn' or 'nasa_dsn_uninverted'; an explicit setting staged beside it must agree">, Visible> code{};
     Annotated<gr::Size_t, "invert_outputs", Doc<"bit j set: coded output j arrived complemented and enters the correlation sign-flipped; bits at or past the polynomial count are refused">>                                                              invert_outputs = 0U;
     Annotated<std::string, "termination", Doc<"'terminated': the frame ends in the zero state and carries K-1 tail bits. 'open': a record cut out of a continuous stream, every step an information bit and both end states free">>                       termination    = std::string("terminated");
+    Annotated<gr::Size_t, "feedback", Doc<"recursive codes: the feedback polynomial in the generators' spelling, bit 0 set; 0 for a feedforward code">>                                                                                                    feedback       = 0U;
+    Annotated<std::int32_t, "initial_state", Doc<"'open' only: the state the record's path starts in, e.g. 0 for a frame cut from its first bit; -1 when unknown">>                                                                                       initial_state  = -1;
 
-    GR_MAKE_REFLECTABLE(ViterbiDecodeSoft, in, out, constraint_length, polynomials, code, invert_outputs, termination);
+    GR_MAKE_REFLECTABLE(ViterbiDecodeSoft, in, out, constraint_length, polynomials, code, invert_outputs, termination, feedback, initial_state);
 
     gr::fec::ConvolutionalCode _code{};
     gr::fec::ViterbiDecoder    _decoder{};
@@ -347,9 +387,9 @@ drops and the metadata carry are ViterbiDecode's.
     void start() { rebuild(); }
 
     void rebuild() {
-        _code        = detail::convolutionalCode(constraint_length.value, polynomials.value, code.value, invert_outputs.value);
+        _code        = detail::convolutionalCode(constraint_length.value, polynomials.value, code.value, invert_outputs.value, feedback.value);
         _termination = detail::terminationByName(termination.value);
-        std::ignore  = _decoder.configure(_code, _termination);
+        detail::configureDecoder(_decoder, _code, _termination, initial_state.value);
         _configured  = true;
     }
 

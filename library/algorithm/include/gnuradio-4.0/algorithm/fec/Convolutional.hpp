@@ -12,8 +12,8 @@
 #include <vector>
 
 /**
- * Non-recursive, non-systematic convolutional codes of rate 1/n, with a terminated
- * maximum-likelihood Viterbi decoder.
+ * Convolutional codes of rate 1/n, feedforward or recursive, with a terminated maximum-likelihood
+ * Viterbi decoder.
  *
  * A code is a constraint length K, three through nine, and n generator polynomials, two through
  * four of them, each K bits wide and conventionally spelled in octal. Polynomial bit i, counting
@@ -27,11 +27,23 @@
  * generator polynomial means, and it is the property against which a code's spelling can be
  * checked against any published statement of a standard code.
  *
- * Frames are terminated. The encoder appends K-1 zero bits after the information, so k
+ * A recursive code adds a feedback polynomial f in the same spelling, bit 0 set: the bit that
+ * enters the register is the information bit XORed with the parity of f over the K-1 bits the
+ * register holds, and the generators tap the register as before. The trellis is the same shape,
+ * indexed by the bit that entered the register, and only the information bit read off a branch
+ * differs. Listing f among the generators emits the information bit itself, which is how a
+ * recursive systematic code (RSC, as in IEEE 802.15.4g) is spelled: f = 017 with the parity
+ * generator 015 is the K = 4 RSC code, its outputs in the order the generators are listed.
+ *
+ * Frames are terminated. The encoder appends K-1 tail steps whose inputs return the register to
+ * the zero state, zeros for a feedforward code and the feedback parity for a recursive one, so k
  * information bits become (k + K - 1) * n coded bits and the trellis both starts and ends in the
  * zero state. One record is one such frame, which is what makes the decode exact: the decoder
  * holds the whole trellis and tracks back from the state termination guarantees, so its answer is
- * the maximum-likelihood path over the frame rather than the survivor of a truncated window.
+ * the maximum-likelihood path over the frame rather than the survivor of a truncated window. A
+ * frame may also be padded after its tail to a whole number of steps, the pad bits encoded like
+ * information (IEEE 802.15.4g pads to a multiple of 16); a padded frame no longer ends in a known
+ * state and is decoded open from the zero state.
  *
  * The decoder takes a hard-decision word of bit items or a soft-decision word of one float per
  * coded bit, the sign carrying the bit and the magnitude the confidence. Its branch metric is the
@@ -67,6 +79,7 @@ struct ConvolutionalCode {
     std::size_t                                    polynomialCount  = 0UZ; ///< n, the coded bits one input step emits
     std::array<std::uint32_t, kConvMaxPolynomials> polynomials{};          ///< the generators, in output order
     std::uint32_t                                  outputInversion = 0U;   ///< bit j set: output j is emitted complemented
+    std::uint32_t                                  feedback        = 0U;   ///< recursive: the feedback polynomial, bit 0 set; 0 for a feedforward code
 
     /// Accept @p length and @p generators as a code, or refuse them and leave this unconfigured.
     ///
@@ -79,11 +92,15 @@ struct ConvolutionalCode {
     /// function, applied identically at both ends, so the trellis keeps its shape and the code
     /// keeps its distance properties; a mask naming an output the code does not have is refused,
     /// because it describes a rate this is not.
-    [[nodiscard]] constexpr bool configure(std::size_t length, std::span<const std::uint32_t> generators, std::uint32_t inversion = 0U) noexcept {
+    ///
+    /// @p feedbackPolynomial makes the code recursive. It must tap the register's input (bit 0)
+    /// and no delay past K-1, or it does not define the bit that enters the register.
+    [[nodiscard]] constexpr bool configure(std::size_t length, std::span<const std::uint32_t> generators, std::uint32_t inversion = 0U, std::uint32_t feedbackPolynomial = 0U) noexcept {
         constraintLength = 0UZ;
         polynomialCount  = 0UZ;
         polynomials      = {};
         outputInversion  = 0U;
+        feedback         = 0U;
 
         if (length < kConvMinConstraintLength || length > kConvMaxConstraintLength) {
             return false;
@@ -105,15 +122,26 @@ struct ConvolutionalCode {
         if ((inversion >> generators.size()) != 0U) {
             return false;
         }
+        if (feedbackPolynomial != 0U && ((feedbackPolynomial & 1U) == 0U || feedbackPolynomial >= past)) {
+            return false;
+        }
 
         constraintLength = length;
         polynomialCount  = generators.size();
         outputInversion  = inversion;
+        feedback         = feedbackPolynomial;
         std::copy(generators.begin(), generators.end(), polynomials.begin());
         return true;
     }
 
     [[nodiscard]] constexpr bool configured() const noexcept { return constraintLength != 0UZ; }
+
+    [[nodiscard]] constexpr bool recursive() const noexcept { return feedback != 0U; }
+
+    /// The feedback parity over the register's K-1 held bits in @p state: what a recursive code XORs
+    /// into the information bit to form the register's input, and so the information bit that
+    /// enters a zero. Zero for a feedforward code.
+    [[nodiscard]] constexpr std::uint32_t feedbackParity(std::uint32_t state) const noexcept { return static_cast<std::uint32_t>(std::popcount((feedback >> 1U) & state) & 1); }
 
     /// Trellis states, one per pattern of the K-1 input bits the register remembers.
     [[nodiscard]] constexpr std::size_t states() const noexcept { return configured() ? (1UZ << (constraintLength - 1UZ)) : 0UZ; }
@@ -139,8 +167,19 @@ struct ConvolutionalCode {
     return ((state << 1U) | (input & 1U)) & mask;
 }
 
-/// Coded bits a terminated frame of @p infoBits information bits occupies.
-[[nodiscard]] inline constexpr std::size_t convolutionalEncodedBits(const ConvolutionalCode& code, std::size_t infoBits) noexcept { return code.configured() ? (infoBits + code.constraintLength - 1UZ) * code.polynomialCount : 0UZ; }
+/// Trellis steps a terminated frame of @p infoBits information bits takes: the information, the K-1
+/// tail steps, and the pad steps that make the count a multiple of @p padMultiple (0: no padding).
+[[nodiscard]] inline constexpr std::size_t convolutionalEncodedSteps(const ConvolutionalCode& code, std::size_t infoBits, std::size_t padMultiple = 0UZ) noexcept {
+    if (!code.configured()) {
+        return 0UZ;
+    }
+    const std::size_t steps = infoBits + code.constraintLength - 1UZ;
+    return padMultiple == 0UZ ? steps : (steps + padMultiple - 1UZ) / padMultiple * padMultiple;
+}
+
+/// Coded bits a terminated frame of @p infoBits information bits occupies, padded after its tail
+/// to a multiple of @p padMultiple steps (0: no padding).
+[[nodiscard]] inline constexpr std::size_t convolutionalEncodedBits(const ConvolutionalCode& code, std::size_t infoBits, std::size_t padMultiple = 0UZ) noexcept { return convolutionalEncodedSteps(code, infoBits, padMultiple) * code.polynomialCount; }
 
 /**
  * @brief How a decoded record's ends are treated.
@@ -177,20 +216,30 @@ enum class ConvTermination : std::uint8_t { Terminated, Open };
 /// Encode @p info as one terminated frame into @p out, one bit per item with the low bit
 /// significant, and answer the coded bits written.
 ///
-/// The K-1 zero bits that return the register to the zero state are appended here rather than
-/// left to the caller, because they are what makes the frame a frame and the decode exact.
-/// Nothing is written and zero is answered when the code is unconfigured or @p out is too short
-/// for the frame `convolutionalEncodedBits` names.
-inline std::size_t convolutionalEncode(const ConvolutionalCode& code, std::span<const std::uint8_t> info, std::span<std::uint8_t> out) noexcept {
-    const std::size_t coded = convolutionalEncodedBits(code, info.size());
+/// The K-1 tail steps that return the register to the zero state are appended here rather than
+/// left to the caller, because they are what makes the frame a frame and the decode exact: zeros
+/// for a feedforward code, the feedback parity for a recursive one. Pad steps of @p padBit follow
+/// the tail until the step count is a multiple of @p padMultiple (0: none), encoded like
+/// information. Nothing is written and zero is answered when the code is unconfigured or @p out is
+/// too short for the frame `convolutionalEncodedBits` names.
+inline std::size_t convolutionalEncode(const ConvolutionalCode& code, std::span<const std::uint8_t> info, std::span<std::uint8_t> out, std::size_t padMultiple = 0UZ, std::uint8_t padBit = 0U) noexcept {
+    const std::size_t coded = convolutionalEncodedBits(code, info.size(), padMultiple);
     if (coded == 0UZ || out.size() < coded) {
         return 0UZ;
     }
 
-    const std::size_t steps = info.size() + code.constraintLength - 1UZ;
-    std::uint32_t     state = 0U;
+    const std::size_t tailEnd = info.size() + code.constraintLength - 1UZ;
+    const std::size_t steps   = convolutionalEncodedSteps(code, info.size(), padMultiple);
+    std::uint32_t     state   = 0U;
     for (std::size_t t = 0UZ; t < steps; ++t) {
-        const std::uint32_t input = (t < info.size()) ? (info[t] & 1U) : 0U;
+        const std::uint32_t parity = code.feedbackParity(state);
+        std::uint32_t       bit    = padBit & 1U; // the information bit of this step
+        if (t < info.size()) {
+            bit = info[t] & 1U;
+        } else if (t < tailEnd) {
+            bit = parity; // the register's input is then zero
+        }
+        const std::uint32_t input = bit ^ parity;
         const std::uint32_t word  = convolutionalBranch(code, state, input);
         for (std::size_t j = 0UZ; j < code.polynomialCount; ++j) {
             out[t * code.polynomialCount + j] = static_cast<std::uint8_t>((word >> j) & 1U);
@@ -425,7 +474,7 @@ private:
 
             distance += static_cast<std::size_t>(std::popcount(emitted ^ _words[t]));
             if (t < info.size()) { // the last K-1 steps are the tail, which carries no information
-                info[t] = static_cast<std::uint8_t>(input);
+                info[t] = static_cast<std::uint8_t>(input ^ _code.feedbackParity(static_cast<std::uint32_t>(previous)));
             }
             state = previous;
         }

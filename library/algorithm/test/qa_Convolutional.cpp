@@ -5,6 +5,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <format>
 #include <initializer_list>
 #include <numbers>
 #include <print>
@@ -655,6 +656,111 @@ const boost::ut::suite<"open termination"> openTerminationTests = [] {
         constexpr std::size_t kConverged = 35UZ; // 5K at K = 7
         expect(std::ranges::equal(std::span(fromBlind).subspan(kConverged), std::span(fromTold).subspan(kConverged))) << "from step 5K on, start knowledge no longer matters";
         expect(std::ranges::equal(std::span(fromTold).first(kSteps - 6UZ), std::span(info).subspan(kFrom, kSteps - 6UZ))) << "and the told decode recovers the data through the errors";
+    };
+
+    "a known start decodes a window that runs past the frame"_test = [] {
+        // a receiver's window: the frame from its first coded bit, then whatever followed it on the air
+        const ConvolutionalCode         code   = codeOf(4UZ, {016U, 015U}); // IEEE 802.15.4g's K = 4 feedforward code
+        const std::vector<std::uint8_t> info   = randomBits(120UZ);
+        std::vector<std::uint8_t>       window = encodeFrame(code, info);
+        const std::vector<std::uint8_t> junk   = randomBits(40UZ);
+        window.insert(window.end(), junk.begin(), junk.end());
+
+        ViterbiDecoder decoder;
+        expect(decoder.configure(code, ConvTermination::Open, 0U));
+        std::vector<std::uint8_t> out(window.size() / 2UZ);
+        std::ignore = decoder.decodeSoft(asSoft(window), out);
+        expect(std::ranges::equal(std::span(out).first(info.size()), info)) << "the frame's bits, whatever the window held after it";
+    };
+};
+
+const boost::ut::suite<"recursive codes and padding"> recursiveTests = [] {
+    using namespace boost::ut;
+    using gr::fec::ConvTermination;
+
+    /// IEEE 802.15.4g's K = 4 recursive systematic code: feedback 1 + D + D^2 + D^3, parity 1 + D^2 + D^3, the
+    /// parity bit emitted before the systematic one.
+    const auto rscCode = [] {
+        ConvolutionalCode                   code;
+        const std::array<std::uint32_t, 2> generators{015U, 017U};
+        expect(code.configure(4UZ, generators, 0U, 017U));
+        return code;
+    };
+
+    "a feedback polynomial must tap the register's input and fit the register"_test = [] {
+        ConvolutionalCode                   code;
+        const std::array<std::uint32_t, 2> generators{015U, 017U};
+        expect(!code.configure(4UZ, generators, 0U, 016U)) << "bit 0 clear: the feedback does not define the register's input";
+        expect(!code.configure(4UZ, generators, 0U, 037U)) << "a tap past K-1";
+        expect(code.configure(4UZ, generators, 0U, 017U));
+        expect(code.recursive());
+        expect(code.configure(4UZ, generators));
+        expect(!code.recursive()) << "configure without feedback is feedforward again";
+    };
+
+    "the recursive systematic code is its textbook recurrence, and its tail returns the register to zero"_test = [&] {
+        const ConvolutionalCode         code  = rscCode();
+        const std::vector<std::uint8_t> info  = randomBits(97UZ);
+        const std::vector<std::uint8_t> coded = encodeFrame(code, info);
+        expect(fatal(eq(coded.size(), (info.size() + 3UZ) * 2UZ)));
+
+        // a_k = u_k + a_{k-1} + a_{k-2} + a_{k-3}, p_k = a_k + a_{k-2} + a_{k-3}; the tail's u_k makes a_k zero
+        std::uint8_t a1 = 0U;
+        std::uint8_t a2 = 0U;
+        std::uint8_t a3 = 0U;
+        for (std::size_t k = 0UZ; k < info.size() + 3UZ; ++k) {
+            const std::uint8_t u = k < info.size() ? info[k] : static_cast<std::uint8_t>(a1 ^ a2 ^ a3);
+            const std::uint8_t a = static_cast<std::uint8_t>(u ^ a1 ^ a2 ^ a3);
+            const std::uint8_t p = static_cast<std::uint8_t>(a ^ a2 ^ a3);
+            expect(eq(coded[2UZ * k], p)) << std::format("parity at step {}", k);
+            expect(eq(coded[2UZ * k + 1UZ], u)) << std::format("systematic at step {}", k);
+            a3 = a2;
+            a2 = a1;
+            a1 = a;
+        }
+        expect(eq(a1 | a2 | a3, 0)) << "the tail leaves the register in the zero state";
+    };
+
+    "a recursive frame round-trips through both decoders, through scattered errors"_test = [&] {
+        const ConvolutionalCode         code  = rscCode();
+        const std::vector<std::uint8_t> info  = randomBits(200UZ);
+        std::vector<std::uint8_t>       coded = encodeFrame(code, info);
+
+        ViterbiDecoder            decoder(code);
+        std::vector<std::uint8_t> hard(info.size());
+        std::vector<std::uint8_t> soft(info.size());
+        expect(eq(decoder.decodeHard(coded, hard).distance, 0UZ));
+        expect(std::ranges::equal(hard, info));
+        std::ignore = decoder.decodeSoft(asSoft(coded), soft);
+        expect(std::ranges::equal(soft, info));
+
+        for (const std::size_t at : {17UZ, 101UZ, 230UZ, 333UZ}) {
+            coded[at] ^= std::uint8_t{1U};
+        }
+        expect(eq(decoder.decodeHard(coded, hard).distance, 4UZ));
+        expect(std::ranges::equal(hard, info)) << "four isolated errors are within the code's reach";
+    };
+
+    "padding follows the tail and is encoded like information"_test = [&] {
+        for (const bool recursive : {false, true}) {
+            ConvolutionalCode code = recursive ? rscCode() : codeOf(4UZ, {016U, 015U});
+            const std::vector<std::uint8_t> info = randomBits(37UZ);
+            expect(eq(gr::fec::convolutionalEncodedSteps(code, info.size(), 16UZ), 48UZ)) << "37 + 3 steps rounded up to 48";
+            expect(eq(convolutionalEncodedBits(code, info.size(), 16UZ), 96UZ));
+            expect(eq(convolutionalEncodedBits(code, 45UZ, 16UZ), 96UZ)) << "45 + 3 is already a multiple";
+
+            std::vector<std::uint8_t> padded(convolutionalEncodedBits(code, info.size(), 16UZ));
+            expect(eq(convolutionalEncode(code, info, padded, 16UZ, 1U), padded.size()));
+            const std::vector<std::uint8_t> plain = encodeFrame(code, info);
+            expect(std::ranges::equal(std::span(padded).first(plain.size()), plain)) << "the frame is unchanged up to the end of its tail";
+
+            ViterbiDecoder decoder;
+            expect(decoder.configure(code, ConvTermination::Open, 0U));
+            std::vector<std::uint8_t> out(48UZ);
+            std::ignore = decoder.decodeSoft(asSoft(padded), out);
+            expect(std::ranges::equal(std::span(out).first(info.size()), info)) << (recursive ? "recursive" : "feedforward");
+            expect(std::ranges::all_of(std::span(out).subspan(40UZ), [](std::uint8_t bit) { return bit == 1U; })) << "the pad steps decode as the pad bit";
+        }
     };
 };
 
