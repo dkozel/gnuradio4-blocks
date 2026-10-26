@@ -593,12 +593,87 @@ const boost::ut::suite<"crc blocks"> crcBlockTests = [] {
         expect(eq(check(checker, std::span<const Record>(batch)).ok.size(), records.size()));
     };
 
+    "a CRC narrower than its field is left-aligned in whole bytes, at the catalog's check value"_test = [] {
+        // RevEng catalog check values over "123456789": CRC-4/INTERLAKEN 0xB, CRC-5/USB 0x19, CRC-12/DECT 0xF5B
+        struct Narrow {
+            const char*               name;
+            gr::property_map          settings;
+            std::vector<std::uint8_t> field;
+        };
+        const std::vector<Narrow> sets{
+            {"CRC-4/INTERLAKEN", {{"width", gr::Size_t{4}}, {"poly", std::uint64_t{0x3}}, {"initial_value", std::uint64_t{0xF}}, {"final_xor", std::uint64_t{0xF}}, {"input_reflected", false}, {"result_reflected", false}}, {0xB0U}},
+            {"CRC-5/USB", {{"width", gr::Size_t{5}}, {"poly", std::uint64_t{0x05}}, {"initial_value", std::uint64_t{0x1F}}, {"final_xor", std::uint64_t{0x1F}}, {"input_reflected", true}, {"result_reflected", true}}, {0xC8U}},
+            {"CRC-12/DECT", {{"width", gr::Size_t{12}}, {"poly", std::uint64_t{0x80F}}, {"initial_value", std::uint64_t{0}}, {"final_xor", std::uint64_t{0}}, {"input_reflected", false}, {"result_reflected", false}}, {0xF5U, 0xB0U}},
+        };
+        const std::string               catalogInput = "123456789";
+        const std::vector<std::uint8_t> message(catalogInput.begin(), catalogInput.end());
+        for (const Narrow& set : sets) {
+            CrcAppend                 appender = make<CrcAppend>(set.settings);
+            CrcCheck                  checker  = make<CrcCheck>(set.settings);
+            const std::vector<Record> input{makeRecord(message)};
+            const std::vector<Record> out = append(appender, std::span<const Record>(input));
+            expect(fatal(eq(out.size(), 1UZ))) << set.name;
+            const std::vector<std::uint8_t> field(at(out, 0UZ).signal_values.begin() + static_cast<std::ptrdiff_t>(message.size()), at(out, 0UZ).signal_values.end());
+            expect(field == set.field) << set.name << "the field holds the check value left-aligned";
+            expect(eq(check(checker, std::span<const Record>(out)).ok.size(), 1UZ)) << set.name;
+
+            Record padded = at(out, 0UZ); // a set padding bit is not the CRC that was sent
+            padded.signal_values.back() = static_cast<std::uint8_t>(padded.signal_values.back() | 0x01U);
+            const std::vector<Record> bad{padded};
+            expect(eq(check(checker, std::span<const Record>(bad)).fail.size(), 1UZ)) << set.name << "the padding is checked too";
+        }
+    };
+
+    "reflect_field_bytes bit-reverses each field byte and nothing else"_test = [] {
+        Rng rng{};
+        for (const ParameterSet& set : kSets) {
+            gr::property_map reflectedSettings = settingsOf(set, "big");
+            reflectedSettings.insert_or_assign("reflect_field_bytes", true);
+            CrcAppend plain     = make<CrcAppend>(settingsOf(set, "big"));
+            CrcAppend reflected = make<CrcAppend>(reflectedSettings);
+            CrcCheck  checker   = make<CrcCheck>(reflectedSettings);
+            CrcCheck  unaware   = make<CrcCheck>(settingsOf(set, "big"));
+
+            const std::vector<Record> input{makeRecord(randomBytes(rng, 33UZ))};
+            const std::vector<Record> a = append(plain, std::span<const Record>(input));
+            const std::vector<Record> b = append(reflected, std::span<const Record>(input));
+            const std::size_t         n = at(a, 0UZ).signal_values.size();
+            expect(fatal(eq(at(b, 0UZ).signal_values.size(), n)));
+            for (std::size_t i = 0UZ; i < n; ++i) {
+                const std::uint8_t want = i < 33UZ ? at(a, 0UZ).signal_values[i] : static_cast<std::uint8_t>(gr::digital::detail::reverseBits(at(a, 0UZ).signal_values[i], 8U));
+                expect(eq(at(b, 0UZ).signal_values[i], want)) << std::format("{} byte {}", set.name, i);
+            }
+            expect(eq(metaU64(at(b, 0UZ), "crc_value"), metaU64(at(a, 0UZ), "crc_value"))) << "the value is the same; only its bytes are sent reversed";
+            expect(eq(check(checker, std::span<const Record>(b)).ok.size(), 1UZ)) << set.name;
+            expect(eq(check(unaware, std::span<const Record>(b)).fail.size(), 1UZ)) << set.name << "a check that does not reflect refuses it";
+        }
+    };
+
+    "zero_pad_to_field computes a short message as if zero bytes extended it"_test = [] {
+        const ParameterSet& set      = kSets[1]; // CRC-16/IBM-3740: a 2-byte field
+        gr::property_map    settings = settingsOf(set, "big");
+        settings.insert_or_assign("zero_pad_to_field", true);
+        CrcAppend appender = make<CrcAppend>(settings);
+        CrcCheck  checker  = make<CrcCheck>(settings);
+
+        const std::vector<std::uint8_t> shortMessage{0x5AU};
+        const std::vector<std::uint8_t> extended{0x5AU, 0x00U};
+        const std::vector<std::uint8_t> fieldLong{1U, 2U, 3U};
+        const std::vector<Record>       input{makeRecord(shortMessage), makeRecord(fieldLong)};
+        const std::vector<Record>       out = append(appender, std::span<const Record>(input));
+        expect(fatal(eq(out.size(), 2UZ)));
+        expect(eq(metaU64(at(out, 0UZ), "crc_value"), kernelOf(set).compute(extended))) << "padded to the field";
+        expect(eq(at(out, 0UZ).signal_values.size(), 3UZ)) << "the padding is not sent";
+        expect(eq(metaU64(at(out, 1UZ), "crc_value"), kernelOf(set).compute(fieldLong))) << "a message as long as the field is not padded";
+        expect(eq(check(checker, std::span<const Record>(out)).ok.size(), 2UZ));
+    };
+
     "degenerate parameters throw at the block before anything is derived from them"_test = [] {
-        for (const gr::Size_t bad : {0U, 1U, 2U, 3U, 5U, 6U, 12U, 65U, 100U, 1000U}) {
+        for (const gr::Size_t bad : {0U, 1U, 2U, 65U, 100U, 1000U}) {
             expect(throws([bad] { std::ignore = make<CrcAppend>({{"width", bad}}); })) << std::format("width {}", bad);
             expect(throws([bad] { std::ignore = make<CrcCheck>({{"width", bad}}); })) << std::format("width {}", bad);
         }
-        for (const gr::Size_t good : {8U, 16U, 24U, 32U, 64U}) {
+        for (const gr::Size_t good : {3U, 4U, 5U, 12U, 8U, 16U, 24U, 32U, 64U}) {
             expect(nothrow([good] { std::ignore = make<CrcAppend>({{"width", good}, {"poly", std::uint64_t{0x07}}}); })) << std::format("width {}", good);
         }
         expect(throws([] { std::ignore = make<CrcAppend>({{"crc_byte_order", std::string("network")}}); }));

@@ -2,6 +2,7 @@
 #define GNURADIO_DIGITAL_CRC_BLOCKS_HPP
 
 #include <algorithm>
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <format>
@@ -36,34 +37,65 @@ enum class ByteOrder : std::uint8_t { Big, Little };
 }
 
 /**
- * @brief Build the kernel, validating `width` before anything is derived from it.
+ * @brief The kernel and the whole-byte field it is carried in, validating `width` before anything is derived from it.
  *
  * No mask, table or byte count is computed until the value has been accepted, so an out-of-range width cannot reach a
- * shift whose count equals its operand's width.
+ * shift whose count equals its operand's width. The field is `ceil(width / 8)` bytes holding the CRC left-aligned, its
+ * low `8 * bytes - width` bits zero: a CRC narrower than its field is sent first, as the register shifting it out
+ * would send it, and the padding after it. `reflectBytes` bit-reverses each field byte, for a link that sends its CRC
+ * field in the opposite bit order to its data; `zeroPad` computes a message shorter than the field as if zero bytes
+ * extended it to the field's length.
  */
-[[nodiscard]] inline gr::digital::Crc buildByteWideCrc(gr::Size_t width, std::uint64_t polynomial, std::uint64_t initialValue, std::uint64_t finalXor, bool inputReflected, bool resultReflected) {
-    if (width < 8U || width > 64U || width % 8U != 0U) {
-        throw gr::exception(std::format("width must be a multiple of 8 in [8, 64] because the block appends whole bytes, got {}", width));
-    }
-    return gr::digital::Crc(static_cast<std::uint8_t>(width), polynomial, initialValue, finalXor, inputReflected, resultReflected);
-}
+struct CrcField {
+    gr::digital::Crc crc;
+    std::size_t      bytes        = 4UZ;
+    std::size_t      padBits      = 0UZ;
+    ByteOrder        order        = ByteOrder::Big;
+    bool             reflectBytes = false;
+    bool             zeroPad      = false;
 
-[[nodiscard]] inline std::uint64_t readTrailingCrc(std::span<const std::uint8_t> bytes, std::size_t crcBytes, ByteOrder order) noexcept {
-    const std::span<const std::uint8_t> field = bytes.last(crcBytes);
-    std::uint64_t                       value = 0ULL;
-    for (std::size_t i = 0UZ; i < crcBytes; ++i) {
-        const std::size_t which = order == ByteOrder::Big ? i : crcBytes - 1UZ - i;
-        value                   = (value << 8U) | static_cast<std::uint64_t>(field[which]);
+    [[nodiscard]] static CrcField build(gr::Size_t width, std::uint64_t polynomial, std::uint64_t initialValue, std::uint64_t finalXor, bool inputReflected, bool resultReflected, std::string_view byteOrder, bool reflectFieldBytes, bool zeroPadToField) {
+        if (width < 3U || width > 64U) {
+            throw gr::exception(std::format("width must be in [3, 64], got {}", width));
+        }
+        const ByteOrder   order = byteOrderFromName(byteOrder);
+        const std::size_t bytes = (static_cast<std::size_t>(width) + 7UZ) / 8UZ;
+        return {gr::digital::Crc(static_cast<std::uint8_t>(width), polynomial, initialValue, finalXor, inputReflected, resultReflected), bytes, 8UZ * bytes - static_cast<std::size_t>(width), order, reflectFieldBytes, zeroPadToField};
     }
-    return value;
-}
 
-inline void appendCrc(std::vector<std::uint8_t>& bytes, std::uint64_t value, std::size_t crcBytes, ByteOrder order) {
-    for (std::size_t i = 0UZ; i < crcBytes; ++i) {
-        const std::size_t shift = order == ByteOrder::Big ? 8UZ * (crcBytes - 1UZ - i) : 8UZ * i;
-        bytes.push_back(static_cast<std::uint8_t>((value >> shift) & 0xFFULL));
+    [[nodiscard]] std::uint64_t compute(std::span<const std::uint8_t> message) const {
+        if (zeroPad && message.size() < bytes) {
+            std::array<std::uint8_t, 8UZ> padded{};
+            std::ranges::copy(message, padded.begin());
+            return crc.compute(std::span<const std::uint8_t>(padded).first(bytes));
+        }
+        return crc.compute(message);
     }
-}
+
+    /// @brief The field's bytes as one word, its first byte in the most significant position when `order` is big.
+    [[nodiscard]] std::uint64_t word(std::uint64_t value) const noexcept { return value << padBits; }
+
+    [[nodiscard]] std::uint8_t onWire(std::uint8_t byte) const noexcept { return reflectBytes ? static_cast<std::uint8_t>(gr::digital::detail::reverseBits(byte, 8U)) : byte; }
+
+    /// @brief The field word of the last `bytes` bytes of @p record, undoing the byte order and reflection.
+    [[nodiscard]] std::uint64_t readTrailing(std::span<const std::uint8_t> record) const noexcept {
+        const std::span<const std::uint8_t> field = record.last(bytes);
+        std::uint64_t                       w     = 0ULL;
+        for (std::size_t i = 0UZ; i < bytes; ++i) {
+            const std::size_t which = order == ByteOrder::Big ? i : bytes - 1UZ - i;
+            w                       = (w << 8U) | static_cast<std::uint64_t>(onWire(field[which]));
+        }
+        return w;
+    }
+
+    void append(std::vector<std::uint8_t>& record, std::uint64_t value) const {
+        const std::uint64_t w = word(value);
+        for (std::size_t i = 0UZ; i < bytes; ++i) {
+            const std::size_t shift = order == ByteOrder::Big ? 8UZ * (bytes - 1UZ - i) : 8UZ * i;
+            record.push_back(onWire(static_cast<std::uint8_t>((w >> shift) & 0xFFULL)));
+        }
+    }
+};
 
 /// @brief One record's byte array, with the single-signal restriction enforced at the port rather than assumed.
 [[nodiscard]] inline std::span<const std::uint8_t> payloadOf(const DataSet<std::uint8_t>& record) {
@@ -110,40 +142,42 @@ GNU Radio 4 has no PDU type and no length-tag convention, so the native variable
 Per-record scalars live in `meta_information[0]`, and the block writes `crc_value` and `crc_width` there, which is what
 lets a receiver's `CrcCheck` be told what to expect by the stream rather than by a duplicated setting.
 
-`width` must be a multiple of 8 and at least 8, because the block appends whole bytes; the kernel itself goes down to 3
-and is reached that way by the header formats. `skip_header_bytes` excludes leading bytes from the computation and
-keeps them in the output, and a record no longer than `skip_header_bytes` has nothing to protect and is dropped with a
-warning naming both numbers rather than being published unprotected. `crc_byte_order` says which end of the appended
-field the most significant byte sits at and defaults to `big`.
+`width` is 3 to 64 bits and the field is `ceil(width/8)` whole bytes; a CRC narrower than its field is left-aligned in
+it, its low bits zero, so a 4-bit CRC is the high nibble of one byte. `skip_header_bytes` excludes leading bytes from
+the computation and keeps them in the output, and a record no longer than `skip_header_bytes` has nothing to protect
+and is dropped with a warning naming both numbers rather than being published unprotected. `crc_byte_order` says which
+end of the appended field the most significant byte sits at and defaults to `big`.
+
+Two settings describe radios that frame in hardware. `reflect_field_bytes` bit-reverses every byte of the field, for a
+link that sends its CRC field in the opposite bit order to its data: an unpack downstream serializes all bytes alike,
+so the field's bytes arrive reversed for it. It is not `result_reflected`, which mirrors the whole register and so
+also moves bits between bytes. `zero_pad_to_field` computes a message shorter than the field as if zero bytes extended
+it to the field's length; the padding is not sent.
 )"">;
 
     PortIn<DataSet<std::uint8_t>>         in;
     PortOut<DataSet<std::uint8_t>, Async> out;
 
-    Annotated<gr::Size_t, "width", Unit<"bit">, detail::CrcSettingsDoc, Visible>                                                        width             = 32U;
-    Annotated<std::uint64_t, "poly", Doc<"generator polynomial, MSB-first, x^w omitted">>                                               poly              = 0x04C11DB7ULL;
-    Annotated<std::uint64_t, "initial_value", Doc<"seed, in the unreflected domain">>                                                   initial_value     = 0xFFFFFFFFULL;
-    Annotated<std::uint64_t, "final_xor", Doc<"XORed into the result last">>                                                            final_xor         = 0xFFFFFFFFULL;
-    Annotated<bool, "input_reflected", Doc<"each message byte enters LSB first">>                                                       input_reflected   = true;
-    Annotated<bool, "result_reflected", Doc<"the register is bit-reversed before final_xor">>                                           result_reflected  = true;
-    Annotated<std::string, "crc_byte_order", Doc<"'big' (most significant CRC byte first) or 'little'">>                                crc_byte_order    = std::string("big");
-    Annotated<gr::Size_t, "skip_header_bytes", Unit<"byte">, Doc<"leading bytes excluded from the computation and kept in the output">> skip_header_bytes = 0U;
+    Annotated<gr::Size_t, "width", Unit<"bit">, detail::CrcSettingsDoc, Visible>                                                        width               = 32U;
+    Annotated<std::uint64_t, "poly", Doc<"generator polynomial, MSB-first, x^w omitted">>                                               poly                = 0x04C11DB7ULL;
+    Annotated<std::uint64_t, "initial_value", Doc<"seed, in the unreflected domain">>                                                   initial_value       = 0xFFFFFFFFULL;
+    Annotated<std::uint64_t, "final_xor", Doc<"XORed into the result last">>                                                            final_xor           = 0xFFFFFFFFULL;
+    Annotated<bool, "input_reflected", Doc<"each message byte enters LSB first">>                                                       input_reflected     = true;
+    Annotated<bool, "result_reflected", Doc<"the register is bit-reversed before final_xor">>                                           result_reflected    = true;
+    Annotated<std::string, "crc_byte_order", Doc<"'big' (most significant CRC byte first) or 'little'">>                                crc_byte_order      = std::string("big");
+    Annotated<gr::Size_t, "skip_header_bytes", Unit<"byte">, Doc<"leading bytes excluded from the computation and kept in the output">> skip_header_bytes   = 0U;
+    Annotated<bool, "reflect_field_bytes", Doc<"bit-reverse each byte of the field: the CRC is sent in the other bit order from the data">> reflect_field_bytes = false;
+    Annotated<bool, "zero_pad_to_field", Doc<"compute a message shorter than the field as if zero bytes extended it to the field's length">> zero_pad_to_field = false;
 
-    GR_MAKE_REFLECTABLE(CrcAppend, in, out, width, poly, initial_value, final_xor, input_reflected, result_reflected, crc_byte_order, skip_header_bytes);
+    GR_MAKE_REFLECTABLE(CrcAppend, in, out, width, poly, initial_value, final_xor, input_reflected, result_reflected, crc_byte_order, skip_header_bytes, reflect_field_bytes, zero_pad_to_field);
 
-    gr::digital::Crc  _crc{32U, 0x04C11DB7ULL, 0xFFFFFFFFULL, 0xFFFFFFFFULL, true, true};
-    detail::ByteOrder _order    = detail::ByteOrder::Big;
-    std::size_t       _crcBytes = 4UZ;
+    detail::CrcField _field = detail::CrcField::build(32U, 0x04C11DB7ULL, 0xFFFFFFFFULL, 0xFFFFFFFFULL, true, true, "big", false, false);
 
     void settingsChanged(const property_map& /*oldSettings*/, const property_map& /*newSettings*/) { rebuild(); }
 
     void start() { rebuild(); }
 
-    void rebuild() {
-        _order    = detail::byteOrderFromName(crc_byte_order);
-        _crc      = detail::buildByteWideCrc(width, poly, initial_value, final_xor, input_reflected, result_reflected);
-        _crcBytes = static_cast<std::size_t>(width) / 8UZ;
-    }
+    void rebuild() { _field = detail::CrcField::build(width, poly, initial_value, final_xor, input_reflected, result_reflected, crc_byte_order.value, reflect_field_bytes, zero_pad_to_field); }
 
     [[nodiscard]] work::Status processBulk(InputSpanLike auto& inSpan, OutputSpanLike auto& outSpan) {
         const bool        connected = outSpan.isConnected; // read once: the count below is derived from it
@@ -157,12 +191,12 @@ field the most significant byte sits at and defaults to `big`.
                 std::println(stderr, "gr::blocks::digital::CrcAppend: dropping a record of {} bytes, which is no longer than skip_header_bytes = {} and has nothing to protect", bytes.size(), skip_header_bytes.value);
                 continue;
             }
-            const std::uint64_t value = _crc.compute(bytes.subspan(static_cast<std::size_t>(skip_header_bytes)));
+            const std::uint64_t value = _field.compute(bytes.subspan(static_cast<std::size_t>(skip_header_bytes)));
 
             DataSet<std::uint8_t> record = inSpan[i];
-            record.signal_values.reserve(bytes.size() + _crcBytes);
-            detail::appendCrc(record.signal_values, value, _crcBytes, _order);
-            detail::resizeRecord(record, bytes.size() + _crcBytes);
+            record.signal_values.reserve(bytes.size() + _field.bytes);
+            _field.append(record.signal_values, value);
+            detail::resizeRecord(record, bytes.size() + _field.bytes);
             detail::putRecordMeta(record, "crc_value", pmt::Value(value));
             detail::putRecordMeta(record, "crc_width", pmt::Value(static_cast<std::uint64_t>(width.value)));
 
@@ -198,32 +232,33 @@ full, it is consumed and dropped, and the block reports the first such drop. A b
 consuming or publishing is the scheduler's definition of no progress, and a chain whose records are nearly all
 damaged would stop at this one.
 
-The length guard is mandatory: a record must hold more than `skip_header_bytes + width/8` bytes or it is dropped with
-a warning, a packet length being attacker-controlled in any receive chain. The check compares values rather than
-testing the residue, so it can report what it received: `meta_information[0]` carries `crc_ok` and the received
-`crc_value`.
+The length guard is mandatory: a record must hold more than `skip_header_bytes` plus the field's `ceil(width/8)` bytes
+or it is dropped with a warning, a packet length being attacker-controlled in any receive chain. The check compares
+values rather than testing the residue, so it can report what it received: `meta_information[0]` carries `crc_ok` and
+the received `crc_value`. The whole field is compared, so a CRC narrower than its field fails when the padding after it
+is not zero. `reflect_field_bytes` and `zero_pad_to_field` read the field as `CrcAppend` with the same settings wrote it.
 )"">;
 
     PortIn<DataSet<std::uint8_t>>         in;
     PortOut<DataSet<std::uint8_t>, Async> ok;
     PortOut<DataSet<std::uint8_t>, Async> fail;
 
-    Annotated<gr::Size_t, "width", Unit<"bit">, detail::CrcSettingsDoc, Visible>                                                    width             = 32U;
-    Annotated<std::uint64_t, "poly", Doc<"generator polynomial, MSB-first, x^w omitted">>                                           poly              = 0x04C11DB7ULL;
-    Annotated<std::uint64_t, "initial_value", Doc<"seed, in the unreflected domain">>                                               initial_value     = 0xFFFFFFFFULL;
-    Annotated<std::uint64_t, "final_xor", Doc<"XORed into the result last">>                                                        final_xor         = 0xFFFFFFFFULL;
-    Annotated<bool, "input_reflected", Doc<"each message byte enters LSB first">>                                                   input_reflected   = true;
-    Annotated<bool, "result_reflected", Doc<"the register is bit-reversed before final_xor">>                                       result_reflected  = true;
-    Annotated<std::string, "crc_byte_order", Doc<"'big' (most significant CRC byte first) or 'little'">>                            crc_byte_order    = std::string("big");
-    Annotated<gr::Size_t, "skip_header_bytes", Unit<"byte">, Doc<"leading bytes excluded from the computation and never stripped">> skip_header_bytes = 0U;
-    Annotated<bool, "discard_crc", Doc<"strip the CRC bytes, on both ports alike">>                                                 discard_crc       = false;
+    Annotated<gr::Size_t, "width", Unit<"bit">, detail::CrcSettingsDoc, Visible>                                                    width               = 32U;
+    Annotated<std::uint64_t, "poly", Doc<"generator polynomial, MSB-first, x^w omitted">>                                           poly                = 0x04C11DB7ULL;
+    Annotated<std::uint64_t, "initial_value", Doc<"seed, in the unreflected domain">>                                               initial_value       = 0xFFFFFFFFULL;
+    Annotated<std::uint64_t, "final_xor", Doc<"XORed into the result last">>                                                        final_xor           = 0xFFFFFFFFULL;
+    Annotated<bool, "input_reflected", Doc<"each message byte enters LSB first">>                                                   input_reflected     = true;
+    Annotated<bool, "result_reflected", Doc<"the register is bit-reversed before final_xor">>                                       result_reflected    = true;
+    Annotated<std::string, "crc_byte_order", Doc<"'big' (most significant CRC byte first) or 'little'">>                            crc_byte_order      = std::string("big");
+    Annotated<gr::Size_t, "skip_header_bytes", Unit<"byte">, Doc<"leading bytes excluded from the computation and never stripped">> skip_header_bytes   = 0U;
+    Annotated<bool, "discard_crc", Doc<"strip the CRC bytes, on both ports alike">>                                                 discard_crc         = false;
+    Annotated<bool, "reflect_field_bytes", Doc<"each byte of the field is bit-reversed: the CRC was sent in the other bit order from the data">> reflect_field_bytes = false;
+    Annotated<bool, "zero_pad_to_field", Doc<"compute a message shorter than the field as if zero bytes extended it to the field's length">> zero_pad_to_field = false;
 
-    GR_MAKE_REFLECTABLE(CrcCheck, in, ok, fail, width, poly, initial_value, final_xor, input_reflected, result_reflected, crc_byte_order, skip_header_bytes, discard_crc);
+    GR_MAKE_REFLECTABLE(CrcCheck, in, ok, fail, width, poly, initial_value, final_xor, input_reflected, result_reflected, crc_byte_order, skip_header_bytes, discard_crc, reflect_field_bytes, zero_pad_to_field);
 
-    gr::digital::Crc  _crc{32U, 0x04C11DB7ULL, 0xFFFFFFFFULL, 0xFFFFFFFFULL, true, true};
-    detail::ByteOrder _order           = detail::ByteOrder::Big;
-    std::size_t       _crcBytes        = 4UZ;
-    bool              _reportedRefused = false;
+    detail::CrcField _field           = detail::CrcField::build(32U, 0x04C11DB7ULL, 0xFFFFFFFFULL, 0xFFFFFFFFULL, true, true, "big", false, false);
+    bool             _reportedRefused = false;
 
     /// @brief Records that failed and were dropped because the `fail` port had no room for them.
     std::uint64_t nRefusedDropped = 0ULL;
@@ -236,18 +271,15 @@ testing the residue, so it can report what it received: `meta_information[0]` ca
         _reportedRefused = false;
     }
 
-    void rebuild() {
-        _order    = detail::byteOrderFromName(crc_byte_order);
-        _crc      = detail::buildByteWideCrc(width, poly, initial_value, final_xor, input_reflected, result_reflected);
-        _crcBytes = static_cast<std::size_t>(width) / 8UZ;
-    }
+    void rebuild() { _field = detail::CrcField::build(width, poly, initial_value, final_xor, input_reflected, result_reflected, crc_byte_order.value, reflect_field_bytes, zero_pad_to_field); }
 
     [[nodiscard]] work::Status processBulk(InputSpanLike auto& inSpan, OutputSpanLike auto& okSpan, OutputSpanLike auto& failSpan) {
         // the guard subtracts rather than adds: skip_header_bytes is 32 bits wide, so on a target whose size_t is also
-        // 32 bits a skip within width/8 bytes of the maximum would carry the sum past the length it is compared with,
-        // and every record would pass a guard it cannot satisfy. shortest is formed in 64 bits, for the message alone.
+        // 32 bits a skip within the field's bytes of the maximum would carry the sum past the length it is compared
+        // with, and every record would pass a guard it cannot satisfy. shortest is formed in 64 bits, for the message.
+        const std::size_t   crcBytes      = _field.bytes;
         const std::size_t   skip          = static_cast<std::size_t>(skip_header_bytes);
-        const std::uint64_t shortest      = static_cast<std::uint64_t>(skip_header_bytes) + static_cast<std::uint64_t>(_crcBytes);
+        const std::uint64_t shortest      = static_cast<std::uint64_t>(skip_header_bytes) + static_cast<std::uint64_t>(crcBytes);
         const std::size_t   available     = inSpan.size();
         const bool          okConnected   = okSpan.isConnected; // read once, so the room test and the store cannot disagree
         const bool          failConnected = failSpan.isConnected;
@@ -257,15 +289,16 @@ testing the residue, so it can report what it received: `meta_information[0]` ca
 
         for (std::size_t i = 0UZ; i < available; ++i) {
             const std::span<const std::uint8_t> bytes = detail::payloadOf(inSpan[i]);
-            if (bytes.size() <= skip || bytes.size() - skip <= _crcBytes) {
-                std::println(stderr, "gr::blocks::digital::CrcCheck: dropping a record of {} bytes, which is no longer than skip_header_bytes + width/8 = {}", bytes.size(), shortest);
+            if (bytes.size() <= skip || bytes.size() - skip <= crcBytes) {
+                std::println(stderr, "gr::blocks::digital::CrcCheck: dropping a record of {} bytes, which is no longer than skip_header_bytes + the CRC field = {}", bytes.size(), shortest);
                 ++consumed;
                 continue;
             }
 
-            const std::uint64_t received   = detail::readTrailingCrc(bytes, _crcBytes, _order);
-            const std::uint64_t recomputed = _crc.compute(bytes.subspan(skip, bytes.size() - skip - _crcBytes));
-            const bool          passed     = received == recomputed;
+            const std::uint64_t receivedField = _field.readTrailing(bytes);
+            const std::uint64_t received      = receivedField >> _field.padBits;
+            const std::uint64_t recomputed    = _field.compute(bytes.subspan(skip, bytes.size() - skip - crcBytes));
+            const bool          passed        = receivedField == _field.word(recomputed);
 
             if (passed) {
                 if (okConnected && onOk >= okSpan.size()) {
@@ -285,7 +318,7 @@ testing the residue, so it can report what it received: `meta_information[0]` ca
 
             DataSet<std::uint8_t> record = inSpan[i];
             if (discard_crc) {
-                detail::resizeRecord(record, bytes.size() - _crcBytes);
+                detail::resizeRecord(record, bytes.size() - crcBytes);
             }
             detail::putRecordMeta(record, "crc_ok", pmt::Value(passed));
             detail::putRecordMeta(record, "crc_value", pmt::Value(received));
