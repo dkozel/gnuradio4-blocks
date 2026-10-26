@@ -289,10 +289,10 @@ template<typename TInput, typename TOutput>
 
 } // namespace detail
 
-GR_REGISTER_BLOCK(gr::blocks::digital::AdditiveScrambler, [T], [ std::uint8_t, gr::DataSet<std::uint8_t> ])
+GR_REGISTER_BLOCK(gr::blocks::digital::AdditiveScrambler, [T], [ std::uint8_t, gr::DataSet<std::uint8_t>, gr::DataSet<float> ])
 
 template<typename T>
-requires std::same_as<T, std::uint8_t> || std::same_as<T, DataSet<std::uint8_t>>
+requires std::same_as<T, std::uint8_t> || std::same_as<T, DataSet<std::uint8_t>> || std::same_as<T, DataSet<float>>
 struct AdditiveScrambler : Block<AdditiveScrambler<T>> {
     using Description = Doc<R""(
 @brief XORs the stream with a free-running LFSR sequence, so that what goes on the air looks like noise whatever the data is.
@@ -336,9 +336,18 @@ the generator resets at the first item of every record, which is 10.4.3's own ru
 record one codeblock — so no tag can reset on the wrong detector and no period needs counting: `reset_tag_key`,
 `reset_tag_value` and `reset_period` are inert there. The record's metadata, name and shape cross verbatim, XOR
 being an involution with no status to report.
+
+A record carrier whitens a span of each record: the items from `skip_items` on, `count_items` of them (0: to the
+end), the sequence starting at the first whitened item. A frame whose header goes out clear, or whose header alone is
+whitened, is one setting rather than a split and a merge; a record shorter than `skip_items` passes unchanged.
+
+`DataSet<float>` is the soft record a soft-decision receive chain descrambles before its decoder: one value per bit,
+the sign carrying the bit. A mask bit of one negates the value, which is XOR on the bit the sign stands for, and the
+magnitude crosses untouched. It holds one bit per item, so `bits_per_item` other than 1 is refused there.
 )"">;
 
-    static constexpr bool kRecordCarrier = std::same_as<T, DataSet<std::uint8_t>>;
+    static constexpr bool kSoftCarrier   = std::same_as<T, DataSet<float>>;
+    static constexpr bool kRecordCarrier = std::same_as<T, DataSet<std::uint8_t>> || kSoftCarrier;
 
     std::conditional_t<kRecordCarrier, PortIn<T, Async>, PortIn<T>>   in;
     std::conditional_t<kRecordCarrier, PortOut<T, Async>, PortOut<T>> out;
@@ -353,10 +362,14 @@ being an involution with no status to report.
     Annotated<std::string, "reset_tag_key", Doc<"tag key marking an epoch boundary, the reset applying before the tagged item; empty disables the tag-driven reset">>                                   reset_tag_key   = std::string(gr::tag::TRIGGER_NAME.shortKey());
     Annotated<std::string, "reset_tag_value", Doc<"if non-empty, the tag's value at that key must be a string equal to this, which narrows the boundary to one detector; empty matches any">>           reset_tag_value{};
     Annotated<gr::Size_t, "reset_period", Unit<"items">, Doc<"items per epoch, counted from the last reset of any cause; 0 disables the periodic reset">>                                               reset_period = 0U;
+    Annotated<gr::Size_t, "skip_items", Unit<"items">, Doc<"record carriers: leading items of each record left clear; the sequence starts at the first whitened item">>                                skip_items   = 0U;
+    Annotated<gr::Size_t, "count_items", Unit<"items">, Doc<"record carriers: items whitened from skip_items on; 0 whitens to the end of the record">>                                                 count_items  = 0U;
 
-    GR_MAKE_REFLECTABLE(AdditiveScrambler, in, out, profile, taps, seed, sequence, sequence_repeat, bits_per_item, bit_order, reset_tag_key, reset_tag_value, reset_period);
+    GR_MAKE_REFLECTABLE(AdditiveScrambler, in, out, profile, taps, seed, sequence, sequence_repeat, bits_per_item, bit_order, reset_tag_key, reset_tag_value, reset_period, skip_items, count_items);
 
-    detail::ScramblerState _state{};
+    detail::ScramblerState    _state{};
+    std::vector<std::uint8_t> _zeros{}; ///< soft carrier: the scrambler's input when it is asked for the mask alone
+    std::vector<std::uint8_t> _mask{};
 
     void settingsChanged(const property_map& /*oldSettings*/, const property_map& /*newSettings*/) {
         _state.resetKey   = property_map::key_type(reset_tag_key.value);
@@ -375,7 +388,12 @@ being an involution with no status to report.
         _state.sinceReset = 0ULL;
     }
 
-    void rebuild() { detail::configureScrambler(_state, detail::ScramblerSettings{profile.value, taps.value, seed.value, sequence.value, sequence_repeat.value, bits_per_item.value, bit_order.value, reset_period.value, false, 0U, {}}, gr::digital::ScramblerMode::Additive); }
+    void rebuild() {
+        detail::configureScrambler(_state, detail::ScramblerSettings{profile.value, taps.value, seed.value, sequence.value, sequence_repeat.value, bits_per_item.value, bit_order.value, reset_period.value, false, 0U, {}}, gr::digital::ScramblerMode::Additive);
+        if (kSoftCarrier && _state.config.bitsPerItem != 1U) { // a profile fills bits_per_item, so the configured value is the one to test
+            throw gr::exception(std::format("a soft record holds one bit per item, so bits_per_item must be 1, got {}", _state.config.bitsPerItem));
+        }
+    }
 
     /// @brief Items a non-repeating explicit sequence could not cover, cumulative over the configuration's life.
     /// Structurally zero without one, since a recursion has no end to run past.
@@ -404,10 +422,24 @@ being an involution with no status to report.
             std::size_t consumed = 0UZ;
             std::size_t made     = 0UZ;
             for (; consumed < inSpan.size() && made < outSpan.size(); ++consumed) {
-                const DataSet<std::uint8_t>& record = inSpan[consumed];
-                DataSet<std::uint8_t>        masked = record; // the record's facts cross verbatim; only the values move
-                gr::digital::resetScrambler(_state.config);   // one record is one epoch, at the record's first item
-                gr::digital::scramble(_state.config, std::span<const std::uint8_t>(record.signal_values), std::span<std::uint8_t>(masked.signal_values));
+                const T&          record = inSpan[consumed];
+                T                 masked = record; // the record's facts cross verbatim; only the values move
+                const std::size_t items  = record.signal_values.size();
+                const std::size_t first  = std::min(items, static_cast<std::size_t>(skip_items));
+                const std::size_t count  = count_items == 0U ? items - first : std::min(items - first, static_cast<std::size_t>(count_items));
+                gr::digital::resetScrambler(_state.config); // one record is one epoch, at the span's first item
+                if constexpr (kSoftCarrier) {
+                    _zeros.assign(count, 0U);
+                    _mask.resize(count);
+                    gr::digital::scramble(_state.config, std::span<const std::uint8_t>(_zeros), std::span<std::uint8_t>(_mask));
+                    for (std::size_t k = 0UZ; k < count; ++k) {
+                        if ((_mask[k] & 1U) != 0U) {
+                            masked.signal_values[first + k] = -masked.signal_values[first + k];
+                        }
+                    }
+                } else {
+                    gr::digital::scramble(_state.config, std::span<const std::uint8_t>(record.signal_values).subspan(first, count), std::span<std::uint8_t>(masked.signal_values).subspan(first, count));
+                }
                 outSpan[made] = std::move(masked);
                 ++made;
             }

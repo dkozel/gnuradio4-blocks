@@ -943,6 +943,57 @@ const boost::ut::suite<"the record carrier"> recordCarrierTests = [] {
             expect(std::ranges::equal(a.samples[0UZ].signal_values, b.samples[0UZ].signal_values)) << "reset_period and reset_tag_key change nothing: the record boundary is the only epoch";
         }
     };
+
+    "a span is whitened from its own first item and the rest crosses clear"_test = [&] {
+        const std::vector<std::uint8_t> bits     = randomItems(64UZ, 2U);
+        const gr::property_map          oneBit   = with(ccsdsSettings(), {{"bits_per_item", gr::Size_t{1U}}});
+        const std::vector<std::uint8_t> zeros(64UZ, 0U);
+        const std::vector<std::uint8_t> sequence = epoch<AdditiveScrambler>(oneBit, std::span<const std::uint8_t>(zeros));
+
+        struct Span {
+            gr::Size_t  skip;
+            gr::Size_t  count;
+            std::size_t first;
+            std::size_t last;
+        };
+        for (const Span s : {Span{10U, 30U, 10UZ, 40UZ}, Span{16U, 0U, 16UZ, 64UZ}, Span{0U, 8U, 0UZ, 8UZ}, Span{60U, 100U, 60UZ, 64UZ}, Span{80U, 0U, 64UZ, 64UZ}}) {
+            RecordScrambler           block   = make<RecordScrambler>(with(oneBit, {{"skip_items", s.skip}, {"count_items", s.count}}));
+            const std::vector<Record> records = {recordOf(bits)};
+            const auto                seen    = spans::run<Record>(block, std::span<const Record>(records));
+            expect(fatal(eq(seen.samples.size(), 1UZ)));
+            for (std::size_t i = 0UZ; i < bits.size(); ++i) {
+                const std::uint8_t want = i >= s.first && i < s.last ? static_cast<std::uint8_t>(bits[i] ^ sequence[i - s.first]) : bits[i];
+                expect(eq(seen.samples[0UZ].signal_values[i], want)) << std::format("skip {} count {}: item {}", s.skip, s.count, i);
+            }
+        }
+    };
+
+    "the soft record negates where the hard record flips, and keeps every magnitude"_test = [&] {
+        using SoftRecord    = gr::DataSet<float>;
+        using SoftScrambler = gr::blocks::digital::AdditiveScrambler<SoftRecord>;
+        const gr::property_map          oneBit = with(ccsdsSettings(), {{"bits_per_item", gr::Size_t{1U}}, {"skip_items", gr::Size_t{5U}}});
+        const std::vector<std::uint8_t> zeros(48UZ, 0U);
+        RecordScrambler                 hard     = make<RecordScrambler>(oneBit);
+        const std::vector<Record>       zeroRecs = {recordOf(zeros)};
+        const auto                      mask     = spans::run<Record>(hard, std::span<const Record>(zeroRecs));
+        expect(fatal(eq(mask.samples.size(), 1UZ)));
+
+        SoftRecord soft;
+        for (std::size_t i = 0UZ; i < zeros.size(); ++i) {
+            soft.signal_values.push_back((i % 3UZ == 0UZ ? -1.0F : 1.0F) * (0.25F + static_cast<float>(i)));
+        }
+        soft.extents.push_back(static_cast<std::int32_t>(soft.signal_values.size()));
+        soft.signal_names.emplace_back("soft");
+        SoftScrambler                 block = make<SoftScrambler>(oneBit);
+        const std::vector<SoftRecord> in    = {soft};
+        const auto                    seen  = spans::run<SoftRecord>(block, std::span<const SoftRecord>(in));
+        expect(fatal(eq(seen.samples.size(), 1UZ)));
+        for (std::size_t i = 0UZ; i < zeros.size(); ++i) {
+            const float want = mask.samples[0UZ].signal_values[i] != 0U ? -soft.signal_values[i] : soft.signal_values[i];
+            expect(eq(seen.samples[0UZ].signal_values[i], want)) << std::format("item {}", i);
+        }
+        expect(throws([] { std::ignore = make<SoftScrambler>({{"profile", std::string("ccsds131")}}); })) << "a profile's 8 bits per item cannot be one soft value";
+    };
 };
 
 int main() { /* not needed for UT */ }
